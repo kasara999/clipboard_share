@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:clipboard_share/services/local_ip_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -33,13 +35,21 @@ void main() {
   });
 
   group('LocalIpService.pickBestLanIp', () {
-    test('prefers Ethernet over other interfaces', () {
+    test('prefers Ethernet over virtual interfaces', () {
       final entry = LocalIpService.pickBestLanIp([
         const LanIpEntry(interfaceName: 'vEthernet X', ip: '10.0.0.5'),
         const LanIpEntry(interfaceName: 'Ethernet', ip: '192.168.151.34'),
-        const LanIpEntry(interfaceName: 'Wi-Fi', ip: '192.168.1.42'),
       ]);
       expect(entry?.ip, '192.168.151.34');
+    });
+
+    test('prefers Wi-Fi over Ethernet on macOS', () {
+      if (!Platform.isMacOS) return;
+      final entry = LocalIpService.pickBestLanIp([
+        const LanIpEntry(interfaceName: 'Ethernet', ip: '192.168.151.34'),
+        const LanIpEntry(interfaceName: 'Wi-Fi', ip: '192.168.1.42'),
+      ]);
+      expect(entry?.ip, '192.168.1.42');
     });
 
     test('prefers 192.168.x when interface type is equal', () {

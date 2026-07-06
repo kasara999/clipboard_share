@@ -85,6 +85,27 @@ class LocalIpService {
   static LanIpEntry? pickBestLanIp(Iterable<LanIpEntry> candidates) {
     final list = candidates.toList();
     if (list.isEmpty) return null;
+
+    // Mac + iPhone はどちらも Wi-Fi 経由でつなぐことが多い
+    if (Platform.isMacOS) {
+      final wifi = list.where((e) {
+        final lower = e.interfaceName.toLowerCase();
+        return lower.contains('wi-fi') ||
+            lower.contains('wifi') ||
+            lower.contains('wlan') ||
+            lower.contains('ワイヤレス');
+      }).toList();
+      if (wifi.isNotEmpty) {
+        wifi.sort((a, b) {
+          final byPrefix =
+              _ipPrefixPriority(a.ip).compareTo(_ipPrefixPriority(b.ip));
+          if (byPrefix != 0) return byPrefix;
+          return a.ip.compareTo(b.ip);
+        });
+        return wifi.first;
+      }
+    }
+
     list.sort((a, b) {
       final byIface = _interfacePriority(a.interfaceName)
           .compareTo(_interfacePriority(b.interfaceName));

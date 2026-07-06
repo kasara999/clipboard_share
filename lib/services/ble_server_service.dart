@@ -35,6 +35,7 @@ class BleServerService {
   final Map<String, bool> _authenticated = {};
   final Map<String, BleConnectedDevice> _devices = {};
   final Map<String, Map<int, String>> _assemblyBuffers = {};
+  final Map<String, Map<String, dynamic>> _pendingAuthOk = {};
 
   bool _advertising = false;
   bool _started = false;
@@ -66,13 +67,15 @@ class BleServerService {
     final manager = _manager!;
     TokenService.ensureInitialized();
 
-    await _ensureAuthorized();
+    await _waitForAdapterReady();
 
     _stateSub ??= manager.stateChanged.listen((event) async {
       if (event.state == BluetoothLowEnergyState.unauthorized) {
-        await _ensureAuthorized();
+        _log('Bluetooth の使用が許可されていません（システム設定を確認）');
       }
     });
+
+    await _waitForAdapterReady();
 
     _readSub ??= manager.characteristicReadRequested.listen(_onReadRequested);
     _writeSub ??= manager.characteristicWriteRequested.listen(_onWriteRequested);
@@ -120,7 +123,7 @@ class BleServerService {
     await manager.addService(service);
 
     final advertisement = Advertisement(
-      name: Platform.isWindows ? null : BleProtocol.advertiseName,
+      name: BleProtocol.advertiseName,
       serviceUUIDs: [BleProtocol.serviceUuid],
     );
     await manager.startAdvertising(advertisement);
@@ -174,12 +177,47 @@ class BleServerService {
     }
   }
 
+  Future<void> _waitForAdapterReady() async {
+    final manager = _manager;
+    if (manager == null) return;
+
+    BluetoothLowEnergyState current = manager.state;
+    if (current == BluetoothLowEnergyState.unknown) {
+      current = await manager.stateChanged
+          .map((event) => event.state)
+          .firstWhere((state) => state != BluetoothLowEnergyState.unknown)
+          .timeout(const Duration(seconds: 10));
+    }
+
+    switch (current) {
+      case BluetoothLowEnergyState.poweredOn:
+        return;
+      case BluetoothLowEnergyState.unauthorized:
+        throw StateError(
+          'Bluetooth の使用が許可されていません。'
+          'システム設定 → プライバシーとセキュリティ → Bluetooth で ClipSync を許可してください。',
+        );
+      case BluetoothLowEnergyState.poweredOff:
+        throw StateError('Bluetooth がオフです。PC の Bluetooth をオンにしてください。');
+      case BluetoothLowEnergyState.unsupported:
+        throw StateError('この PC は Bluetooth 待ち受けに対応していません。');
+      default:
+        throw StateError('Bluetooth の準備ができません（$current）');
+    }
+  }
+
   Future<void> _ensureAuthorized() async {
     final manager = _manager;
     if (manager == null) return;
-    if (manager.state == BluetoothLowEnergyState.unauthorized) {
+    if (manager.state != BluetoothLowEnergyState.unauthorized) return;
+    if (Platform.isAndroid) {
       await manager.authorize();
+      return;
     }
+    throw StateError(
+      'Bluetooth の使用が許可されていません。'
+      'システム設定で ClipSync の Bluetooth を許可してください。',
+    );
   }
 
   Future<void> _onReadRequested(GATTCharacteristicReadRequestedEventArgs event) async {
@@ -240,10 +278,15 @@ class BleServerService {
             );
             _devices[centralId] = device;
             _devicesController.add(devices);
-            await _sendToCentral(central, {
+            final authOk = {
               'type': 'auth_ok',
               'platform': Platform.operatingSystem,
-            });
+            };
+            if (_notifyCentrals.containsKey(centralId)) {
+              await _sendToCentral(central, authOk);
+            } else {
+              _pendingAuthOk[centralId] = authOk;
+            }
             _log('Bluetooth 認証成功 ($platform)');
           } else {
             await _sendToCentral(central, {
@@ -274,8 +317,13 @@ class BleServerService {
     if (event.state) {
       _notifyCentrals[centralId] = event.central;
       _log('Bluetooth 通知購読開始 ($centralId)');
+      final pending = _pendingAuthOk.remove(centralId);
+      if (pending != null) {
+        unawaited(_sendToCentral(event.central, pending));
+      }
     } else {
       _notifyCentrals.remove(centralId);
+      _pendingAuthOk.remove(centralId);
       _authenticated.remove(centralId);
       _devices.remove(centralId);
       _assemblyBuffers.remove(centralId);

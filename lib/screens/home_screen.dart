@@ -8,6 +8,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../constants/platform_labels.dart';
 import '../services/ble_server_service.dart';
+import '../services/bluetooth_permission_service.dart';
 import '../services/clipboard_service.dart';
 import '../services/local_ip_service.dart';
 import '../services/token_service.dart';
@@ -45,18 +46,16 @@ class _HomeScreenState extends State<HomeScreen> {
   final _server = WebSocketServer();
   final _bleServer = BleServerService();
   final _clipboardService = ClipboardService();
+  final _bluetoothPermission = BluetoothPermissionService();
 
   List<ConnectedDevice> _devices = [];
   List<BleConnectedDevice> _bleDevices = [];
   final List<_HistoryEntry> _history = [];   // クリップボード履歴（最大50件）
   String? _localIp;
-  List<LanIpEntry> _lanIpEntries = [];
   bool _serverRunning = false;
-  bool _bleRunning = false;
   String? _bleError;
   String? _serverError;
   String? _firewallHint;
-  int _inboundRequestCount = 0;
   final List<String> _connectionLogs = [];
 
   // StreamSubscription: Streamの購読を管理するオブジェクト
@@ -68,8 +67,53 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _startServer();
-    _startBleServer();
     _setupClipboardSync();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_promptBluetoothPermissionIfNeeded());
+    });
+  }
+
+  Future<void> _promptBluetoothPermissionIfNeeded() async {
+    if (!BleServerService.isSupported) return;
+
+    if (!_bluetoothPermission.isRequired) {
+      await _startBleServer();
+      return;
+    }
+
+    if (await _bluetoothPermission.hasCompletedOnboarding()) {
+      await _startBleServer();
+      return;
+    }
+
+    if (!mounted) return;
+    final allow = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Bluetooth の使用'),
+        content: const Text(
+          'スマートフォンの ClipSync と Bluetooth で接続するために、'
+          'Bluetooth の使用許可が必要です。\n\n'
+          '次に表示される macOS のダイアログで「許可」を選んでください。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('あとで'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('許可する'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || allow != true) return;
+
+    await _bluetoothPermission.markCompleted();
+    await _startBleServer();
   }
 
   // WebSocketサーバーを起動して、接続・メッセージの監視を開始する
@@ -80,12 +124,11 @@ class _HomeScreenState extends State<HomeScreen> {
           WebSocketServer.defaultPort,
         );
         if (!mounted) return;
+        // ユーザーの対応が必要な場合のみ表示する
         _firewallHint = switch (fw.status) {
-          FirewallSetupStatus.added => 'Windows ファイアウォールにポート ${WebSocketServer.defaultPort} を許可しました',
-          FirewallSetupStatus.alreadyExists => null,
-          FirewallSetupStatus.skipped => null,
           FirewallSetupStatus.failed =>
             'ファイアウォール規則の自動追加に失敗しました。McAfee 等でポート ${WebSocketServer.defaultPort} を許可してください。',
+          _ => null,
         };
       }
 
@@ -97,8 +140,6 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _serverRunning = true;
         _localIp = ip;
-        _lanIpEntries = entries;
-        _inboundRequestCount = _server.inboundRequestCount;
       });
     } catch (e) {
       if (!mounted) return;
@@ -115,13 +156,17 @@ class _HomeScreenState extends State<HomeScreen> {
     }));
 
     _subs.add(_server.connectionLogStream.listen((event) {
-      if (!mounted) return;
-      setState(() {
-        _inboundRequestCount = _server.inboundRequestCount;
-        _connectionLogs.insert(0, event.message);
-        if (_connectionLogs.length > 5) _connectionLogs.removeLast();
-      });
+      _pushLog(event.message);
     }));
+  }
+
+  // ログはメイン画面には出さず、ログダイアログからだけ見られるようにする
+  void _pushLog(String message) {
+    if (!mounted) return;
+    setState(() {
+      _connectionLogs.insert(0, '[${_formatTime(DateTime.now())}] $message');
+      if (_connectionLogs.length > 100) _connectionLogs.removeLast();
+    });
   }
 
   Future<void> _startBleServer() async {
@@ -129,10 +174,12 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await _bleServer.start();
       if (!mounted) return;
-      setState(() => _bleRunning = _bleServer.isAdvertising);
+      _pushLog('Bluetooth 待ち受けを開始しました');
     } catch (e) {
       if (!mounted) return;
-      setState(() => _bleError = e.toString());
+      final message = e is StateError ? e.message : e.toString();
+      setState(() => _bleError = message);
+      _pushLog('Bluetooth 起動エラー: $message');
       return;
     }
 
@@ -145,23 +192,14 @@ class _HomeScreenState extends State<HomeScreen> {
       _addRemoteToHistory(message);
     }));
 
-    _subs.add(_bleServer.logStream.listen((message) {
-      if (!mounted) return;
-      setState(() {
-        _connectionLogs.insert(0, message);
-        if (_connectionLogs.length > 5) _connectionLogs.removeLast();
-      });
-    }));
+    _subs.add(_bleServer.logStream.listen(_pushLog));
   }
 
   Future<void> _refreshLocalIp() async {
     final entries = await LocalIpService.getLanIpEntries();
     final ip = LocalIpService.pickBestLanIp(entries)?.ip;
     if (!mounted) return;
-    setState(() {
-      _lanIpEntries = entries;
-      _localIp = ip;
-    });
+    setState(() => _localIp = ip);
   }
 
   // クリップボードの定期監視を開始して、変化があれば全iPhoneに送信する
@@ -320,6 +358,40 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // トラブルシューティング用の接続ログ（通常操作では見せない）
+  void _showLogDialog() {
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('接続ログ'),
+        content: SizedBox(
+          width: 420,
+          height: 360,
+          child: _connectionLogs.isEmpty
+              ? const Center(
+                  child: Text('ログはまだありません', style: TextStyle(color: Colors.grey)),
+                )
+              : ListView.builder(
+                  itemCount: _connectionLogs.length,
+                  itemBuilder: (_, i) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: SelectableText(
+                      _connectionLogs[i],
+                      style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                    ),
+                  ),
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('閉じる'),
+          ),
+        ],
+      ),
+    );
+  }
+
   // dispose: ウィジェットが画面から取り除かれるときに呼ばれる（後片付け）
   // メモリリークを防ぐために、Streamの購読やタイマーを必ず解放する
   @override
@@ -345,6 +417,11 @@ class _HomeScreenState extends State<HomeScreen> {
               tooltip: '履歴をクリア',
               onPressed: () => setState(() => _history.clear()),
             ),
+          IconButton(
+            icon: const Icon(Icons.receipt_long),
+            tooltip: '接続ログ',
+            onPressed: _showLogDialog,
+          ),
         ],
       ),
       body: Column(
@@ -387,7 +464,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    _serverRunning ? 'サーバー起動中' : '起動中...',
+                    _serverRunning
+                        ? '接続の準備ができました'
+                        : '起動中...',
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                 ),
@@ -398,80 +477,33 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ],
             ),
-            if (_serverRunning) ...[
+            if (_serverRunning && _localIp == null) ...[
               const SizedBox(height: 8),
               Text(
-                _localIp != null
-                    ? '接続先: $_localIp:${WebSocketServer.defaultPort}'
-                    : 'IPアドレスを取得できません（Wi-Fi/有線LANを確認）',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: _localIp != null ? null : Colors.orange[800],
-                ),
+                'IPアドレスを取得できません。Wi-Fi または有線LANの接続を確認してください。',
+                style: TextStyle(fontSize: 12, color: Colors.orange[800]),
               ),
-              if (_lanIpEntries.length > 1) ...[
-                const SizedBox(height: 4),
-                Text(
-                  '検出したIP: ${_lanIpEntries.map((e) => e.ip).join(', ')}',
-                  style: TextStyle(fontSize: 11, color: Colors.grey[700]),
-                ),
-                const SizedBox(height: 2),
-                const Text(
-                  'ipconfig の IPv4 と一致しない場合は QR を開く前に更新してください',
-                  style: TextStyle(fontSize: 11, color: Colors.orange),
-                ),
-              ],
-              const SizedBox(height: 4),
-              Text(
-                '受信ログ: $_inboundRequestCount 件'
-                '${_inboundRequestCount == 0 ? '（スマホからまだ届いていません）' : ''}',
-                style: TextStyle(fontSize: 11, color: Colors.grey[700]),
-              ),
-              if (_connectionLogs.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    _connectionLogs.first,
-                    style: const TextStyle(fontSize: 11),
-                  ),
-                ),
-              if (_firewallHint != null) ...[
-                const SizedBox(height: 4),
-                Text(_firewallHint!, style: TextStyle(fontSize: 11, color: Colors.blue[800])),
-              ],
-              if (BleServerService.isSupported) ...[
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Icon(
-                      _bleRunning ? Icons.bluetooth_connected : Icons.bluetooth_disabled,
-                      size: 16,
-                      color: _bleRunning ? Colors.blue : Colors.grey,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        _bleError != null
-                            ? 'Bluetooth エラー: $_bleError'
-                            : _bleRunning
-                                ? 'Bluetooth 待ち受け中（スマホの「Bluetooth」タブから接続）'
-                                : 'Bluetooth 起動中...',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: _bleError != null ? Colors.red : Colors.grey[700],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton.icon(
                   onPressed: _refreshLocalIp,
                   icon: const Icon(Icons.refresh, size: 16),
-                  label: const Text('IPを再取得'),
+                  label: const Text('再試行'),
                 ),
+              ),
+            ],
+            if (_firewallHint != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _firewallHint!,
+                style: TextStyle(fontSize: 12, color: Colors.orange[800]),
+              ),
+            ],
+            if (_bleError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _bleError!,
+                style: const TextStyle(fontSize: 12, color: Colors.red),
               ),
             ],
           ],
