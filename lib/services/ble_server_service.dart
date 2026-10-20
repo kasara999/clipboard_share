@@ -1,12 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
 
 import '../constants/ble_protocol.dart';
+import 'ble_host_info.dart';
 import 'ble_message_codec.dart';
+import 'client_device_name.dart';
+import 'identity_key_service.dart';
 import 'token_service.dart';
 
 class BleConnectedDevice {
@@ -14,12 +18,14 @@ class BleConnectedDevice {
   final Central central;
   final DateTime connectedAt;
   final String platform;
+  final String? displayName;
 
   BleConnectedDevice({
     required this.id,
     required this.central,
     required this.connectedAt,
     required this.platform,
+    this.displayName,
   });
 
   String get address => central.uuid.toString();
@@ -36,6 +42,7 @@ class BleServerService {
   final Map<String, BleConnectedDevice> _devices = {};
   final Map<String, Map<int, String>> _assemblyBuffers = {};
   final Map<String, Map<String, dynamic>> _pendingAuthOk = {};
+  final Map<String, Timer> _unsubscribeCleanupTimers = {};
 
   bool _advertising = false;
   bool _started = false;
@@ -66,12 +73,13 @@ class BleServerService {
     _manager ??= PeripheralManager();
     final manager = _manager!;
     TokenService.ensureInitialized();
+    await IdentityKeyService.instance.ensureInitialized();
 
     await _waitForAdapterReady();
 
     _stateSub ??= manager.stateChanged.listen((event) async {
       if (event.state == BluetoothLowEnergyState.unauthorized) {
-        _log('Bluetooth の使用が許可されていません（システム設定を確認）');
+        _log('Bluetooth access not allowed (check System Settings)');
       }
     });
 
@@ -83,13 +91,7 @@ class BleServerService {
 
     await manager.removeAllServices();
 
-    final deviceInfoBytes = Uint8List.fromList(
-      utf8.encode(jsonEncode({
-        'token': TokenService.token,
-        'platform': Platform.operatingSystem,
-        'v': BleProtocol.protocolVersion,
-      })),
-    );
+    final hostName = bleHostDisplayName();
 
     _messageCharacteristic = GATTCharacteristic.mutable(
       uuid: BleProtocol.messageUuid,
@@ -106,30 +108,34 @@ class BleServerService {
       descriptors: [],
     );
 
+    final deviceInfoCharacteristic = GATTCharacteristic.mutable(
+      uuid: BleProtocol.deviceInfoUuid,
+      properties: [GATTCharacteristicProperty.read],
+      permissions: [GATTCharacteristicPermission.read],
+      descriptors: [],
+    );
+
     final service = GATTService(
       uuid: BleProtocol.serviceUuid,
       isPrimary: true,
       includedServices: [],
       characteristics: [
-        GATTCharacteristic.immutable(
-          uuid: BleProtocol.deviceInfoUuid,
-          value: deviceInfoBytes,
-          descriptors: [],
-        ),
+        deviceInfoCharacteristic,
         _messageCharacteristic!,
       ],
     );
 
     await manager.addService(service);
 
+    final advertiseName = bleAdvertiseName();
     final advertisement = Advertisement(
-      name: BleProtocol.advertiseName,
+      name: advertiseName,
       serviceUUIDs: [BleProtocol.serviceUuid],
     );
     await manager.startAdvertising(advertisement);
     _advertising = true;
     _started = true;
-    _log('Bluetooth 待ち受け開始 (${BleProtocol.advertiseName})');
+    _log('Bluetooth listening started ($hostName / adv=$advertiseName)');
   }
 
   Future<void> stop() async {
@@ -141,27 +147,31 @@ class BleServerService {
       _advertising = false;
     }
     await manager.removeAllServices();
+    for (final timer in _unsubscribeCleanupTimers.values) {
+      timer.cancel();
+    }
+    _unsubscribeCleanupTimers.clear();
     _notifyCentrals.clear();
     _authenticated.clear();
+    _pendingAuthOk.clear();
     _devices.clear();
     _devicesController.add(devices);
     _started = false;
-    _log('Bluetooth 待ち受け停止');
+    _log('Bluetooth listening stopped');
   }
 
   void broadcast(Map<String, dynamic> message, {String? excludeId}) {
     final characteristic = _messageCharacteristic;
     if (characteristic == null || !_advertising) return;
 
-    final chunks = BleMessageCodec.encode(jsonEncode(message));
     for (final entry in _notifyCentrals.entries) {
       if (excludeId != null && entry.key == excludeId) continue;
       if (_authenticated[entry.key] != true) continue;
-      unawaited(_notifyChunks(entry.value, characteristic, chunks));
+      unawaited(_sendToCentral(entry.value, message));
     }
   }
 
-  Future<void> _notifyChunks(
+  Future<bool> _notifyChunks(
     Central central,
     GATTCharacteristic characteristic,
     List<Uint8List> chunks,
@@ -173,8 +183,12 @@ class BleServerService {
           characteristic,
           value: chunk,
         );
-      } catch (_) {}
+      } catch (e) {
+        _log('Bluetooth notify failed (${chunk.length} bytes): $e');
+        return false;
+      }
     }
+    return true;
   }
 
   Future<void> _waitForAdapterReady() async {
@@ -194,15 +208,15 @@ class BleServerService {
         return;
       case BluetoothLowEnergyState.unauthorized:
         throw StateError(
-          'Bluetooth の使用が許可されていません。'
-          'システム設定 → プライバシーとセキュリティ → Bluetooth で ClipSync を許可してください。',
+          'Bluetooth access is not allowed. '
+          'In System Settings → Privacy & Security → Bluetooth, allow ClipSync.',
         );
       case BluetoothLowEnergyState.poweredOff:
-        throw StateError('Bluetooth がオフです。PC の Bluetooth をオンにしてください。');
+        throw StateError('Bluetooth is off. Turn on Bluetooth on this PC.');
       case BluetoothLowEnergyState.unsupported:
-        throw StateError('この PC は Bluetooth 待ち受けに対応していません。');
+        throw StateError('This PC does not support Bluetooth listening.');
       default:
-        throw StateError('Bluetooth の準備ができません（$current）');
+        throw StateError('Bluetooth is not ready ($current)');
     }
   }
 
@@ -215,8 +229,8 @@ class BleServerService {
       return;
     }
     throw StateError(
-      'Bluetooth の使用が許可されていません。'
-      'システム設定で ClipSync の Bluetooth を許可してください。',
+      'Bluetooth access is not allowed. '
+      'Allow ClipSync to use Bluetooth in System Settings.',
     );
   }
 
@@ -233,10 +247,14 @@ class BleServerService {
     final deviceInfo = utf8.encode(jsonEncode({
       'token': TokenService.token,
       'platform': Platform.operatingSystem,
+      'name': bleHostDisplayName(),
+      'pk': IdentityKeyService.instance.publicKeyBase64,
       'v': BleProtocol.protocolVersion,
     }));
     final offset = request.offset;
-    final value = Uint8List.fromList(deviceInfo.sublist(offset.clamp(0, deviceInfo.length)));
+    final value = Uint8List.fromList(
+      deviceInfo.sublist(offset.clamp(0, deviceInfo.length)),
+    );
     await _mgr.respondReadRequestWithValue(request, value: value);
   }
 
@@ -264,50 +282,88 @@ class BleServerService {
       final message = jsonDecode(jsonText) as Map<String, dynamic>;
       final type = message['type'] as String?;
 
-      if (_authenticated[centralId] != true) {
-        if (type == 'auth') {
-          final token = message['token'] as String?;
-          if (token != null && TokenService.validate(token)) {
-            _authenticated[centralId] = true;
-            final platform = message['platform'] as String? ?? 'unknown';
-            final device = BleConnectedDevice(
-              id: centralId,
-              central: central,
-              connectedAt: DateTime.now(),
-              platform: platform,
-            );
-            _devices[centralId] = device;
-            _devicesController.add(devices);
-            final authOk = {
-              'type': 'auth_ok',
-              'platform': Platform.operatingSystem,
-            };
-            if (_notifyCentrals.containsKey(centralId)) {
-              await _sendToCentral(central, authOk);
-            } else {
-              _pendingAuthOk[centralId] = authOk;
-            }
-            _log('Bluetooth 認証成功 ($platform)');
+      if (type == 'auth') {
+        final token = message['token'] as String?;
+        if (token != null && TokenService.validate(token)) {
+          final already = _authenticated[centralId] == true;
+          _authenticated[centralId] = true;
+          final platform = message['platform'] as String? ?? 'unknown';
+          final clientName = parseClientDeviceName(message);
+          final device = BleConnectedDevice(
+            id: centralId,
+            central: central,
+            connectedAt: DateTime.now(),
+            platform: platform,
+            displayName: clientName,
+          );
+          _devices[centralId] = device;
+          _devicesController.add(devices);
+          final authOk = {
+            'type': 'auth_ok',
+            'platform': Platform.operatingSystem,
+            'name': bleHostDisplayName(),
+          };
+          // 購読前／notify 失敗／クライアント再送に備えて保持し、送れるまで再試行する
+          _pendingAuthOk[centralId] = authOk;
+          unawaited(_flushAuthOk(central, centralId));
+          if (!already) {
+            _log('Bluetooth auth succeeded (${clientName ?? platform})');
           } else {
+            _log('Bluetooth auth resent (${clientName ?? platform})');
+          }
+        } else {
+          _log('Bluetooth auth failed');
+          if (_notifyCentrals.containsKey(centralId)) {
             await _sendToCentral(central, {
               'type': 'auth_error',
               'message': 'Invalid token',
             });
-            _log('Bluetooth 認証失敗');
           }
         }
         return;
       }
 
+      if (_authenticated[centralId] != true) return;
+
       _messageController.add(message);
     } catch (_) {}
   }
 
-  Future<void> _sendToCentral(Central central, Map<String, dynamic> message) async {
+  Future<bool> _sendToCentral(Central central, Map<String, dynamic> message) async {
     final characteristic = _messageCharacteristic;
-    if (characteristic == null) return;
-    final chunks = BleMessageCodec.encode(jsonEncode(message));
-    await _notifyChunks(central, characteristic, chunks);
+    if (characteristic == null) return false;
+
+    var maxLen = BleProtocol.maxChunkBytes;
+    try {
+      maxLen = await _mgr.getMaximumNotifyLength(central);
+    } catch (e) {
+      _log('getMaximumNotifyLength failed: $e');
+    }
+    if (maxLen < 20) maxLen = 20;
+
+    final chunks = BleMessageCodec.encode(
+      jsonEncode(message),
+      maxBytes: maxLen,
+    );
+    return _notifyChunks(central, characteristic, chunks);
+  }
+
+  /// auth_ok を notify 購読待ち込みで数回再送する（時間差・一時失敗に強くする）。
+  Future<void> _flushAuthOk(Central central, String centralId) async {
+    for (var attempt = 0; attempt < 5; attempt++) {
+      final pending = _pendingAuthOk[centralId];
+      if (pending == null) return;
+      if (!_notifyCentrals.containsKey(centralId)) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        continue;
+      }
+      final sent = await _sendToCentral(central, pending);
+      if (sent) {
+        _pendingAuthOk.remove(centralId);
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
   }
 
   void _onNotifyStateChanged(GATTCharacteristicNotifyStateChangedEventArgs event) {
@@ -315,24 +371,35 @@ class BleServerService {
     if (event.characteristic.uuid != BleProtocol.messageUuid) return;
 
     if (event.state) {
+      _unsubscribeCleanupTimers.remove(centralId)?.cancel();
       _notifyCentrals[centralId] = event.central;
-      _log('Bluetooth 通知購読開始 ($centralId)');
-      final pending = _pendingAuthOk.remove(centralId);
-      if (pending != null) {
-        unawaited(_sendToCentral(event.central, pending));
+      _log('Bluetooth notifications subscribed ($centralId)');
+      if (_pendingAuthOk.containsKey(centralId)) {
+        unawaited(_flushAuthOk(event.central, centralId));
       }
     } else {
+      // CCCD の一瞬オフ対策: すぐには切断扱いにせず、再購読がなければ掃除する
       _notifyCentrals.remove(centralId);
-      _pendingAuthOk.remove(centralId);
-      _authenticated.remove(centralId);
-      _devices.remove(centralId);
-      _assemblyBuffers.remove(centralId);
-      _devicesController.add(devices);
-      _log('Bluetooth 切断 ($centralId)');
+      _log('Bluetooth notifications unsubscribed ($centralId)');
+      _unsubscribeCleanupTimers[centralId]?.cancel();
+      _unsubscribeCleanupTimers[centralId] = Timer(
+        const Duration(seconds: 2),
+        () {
+          if (_notifyCentrals.containsKey(centralId)) return;
+          _pendingAuthOk.remove(centralId);
+          _authenticated.remove(centralId);
+          _devices.remove(centralId);
+          _assemblyBuffers.remove(centralId);
+          _devicesController.add(devices);
+          _unsubscribeCleanupTimers.remove(centralId);
+          _log('Bluetooth disconnected ($centralId)');
+        },
+      );
     }
   }
 
   void _log(String message) {
+    developer.log(message, name: 'ClipSync.BLE');
     if (!_logController.isClosed) {
       _logController.add(message);
     }

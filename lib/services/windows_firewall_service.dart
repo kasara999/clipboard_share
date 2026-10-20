@@ -41,7 +41,7 @@ class WindowsFirewallService {
 
   static String _trimOutput(String raw) {
     final text = raw.trim();
-    if (text.isEmpty) return '管理者権限が必要な場合があります';
+    if (text.isEmpty) return 'Administrator privileges may be required';
     return text.length > 200 ? '${text.substring(0, 200)}...' : text;
   }
 }

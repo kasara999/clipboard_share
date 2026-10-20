@@ -1,37 +1,32 @@
 import 'dart:math';
 
-// 【TokenService】
-// アプリ起動時に1回だけランダムなトークン（合言葉）を生成し、
-// iPhoneが接続してきたときにそのトークンが一致するか確認する。
-// これにより、同じWi-Fi内の知らない端末が勝手に接続できないようにしている。
+/// 一時セッショントークン（QR に載せ、BLE 認証で検証する）。
+/// 長期の身元は [IdentityKeyService]、こちらは短命の合言葉。
 class TokenService {
-  // static: インスタンスを作らなくてもクラス名.tokenで直接呼べる
-  // _token: アンダースコアで始まる変数はこのファイル内からしかアクセスできない（プライベート）
-  static String? _token; // ?はnull（値なし）を許可する型
+  static String? _token;
 
-  // getterプロパティ: _tokenにアクセスするための窓口
-  // ??=は「もし_tokenがnullなら右辺を代入する」演算子
-  // → 2回目以降は生成せず、最初に作ったトークンをそのまま返す（シングルトンパターン）
   static String get token {
     _token ??= _generateToken();
-    return _token!; // !はnullでないことを保証する（nullなら実行時エラー）
+    return _token!;
   }
 
-  // 32文字のランダム文字列を生成する
+  /// QR 表示のたびに新しい一時トークンを発行する。
+  static String rotate() {
+    _token = _generateToken();
+    return _token!;
+  }
+
   static String _generateToken() {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    // Random.secure(): 暗号学的に安全な乱数生成器（予測されにくい）
+    const chars =
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
     final random = Random.secure();
-    // List.generate(32, ...) で32個の要素を持つリストを作り、joinで1つの文字列に結合
     return List.generate(32, (_) => chars[random.nextInt(chars.length)]).join();
   }
 
-  /// サーバー起動前に呼び、QR を開かなくても認証できるようにする。
   static void ensureInitialized() {
-    // ignore: unnecessary_statements — getter 副作用で _token を生成
+    // ignore: unnecessary_statements
     token;
   }
 
-  // 受け取ったトークンが正しいかチェックする
   static bool validate(String value) => value == token;
 }

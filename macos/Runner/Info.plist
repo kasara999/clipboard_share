@@ -29,6 +29,8 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>スマートフォンの ClipSync と Bluetooth で接続し、クリップボードを共有するために Bluetooth を使用します。</string>
+	<string>ClipSync uses Bluetooth to connect to ClipSync on your phone and share the clipboard.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ClipSync uses local network information to connect to your phone on the same Wi-Fi.</string>
 </dict>
 </plist>

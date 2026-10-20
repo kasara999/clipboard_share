@@ -25,4 +25,22 @@ void main() {
     }
     expect(decoded, original);
   });
+
+  test('encode respects maxBytes for MTU-limited notify', () {
+    final original = jsonEncode({
+      'type': 'auth_ok',
+      'platform': 'macos',
+      'name': 'chicow',
+    });
+    final chunks = BleMessageCodec.encode(original, maxBytes: 80);
+    for (final chunk in chunks) {
+      expect(chunk.length, lessThanOrEqualTo(80));
+    }
+    final assembly = <int, String>{};
+    String? decoded;
+    for (final chunk in chunks) {
+      decoded = BleMessageCodec.decodeChunk(chunk, assembly: assembly);
+    }
+    expect(decoded, original);
+  });
 }

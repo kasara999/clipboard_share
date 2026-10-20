@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
 
+import 'ble_host_info.dart';
+import 'client_device_name.dart';
 import 'token_service.dart';
 
 /// サーバー側の接続診断イベント。
@@ -19,6 +22,7 @@ class ConnectedDevice {
   final String address;
   final DateTime connectedAt;
   final String platform;
+  final String? displayName;
 
   ConnectedDevice({
     required this.id,
@@ -26,6 +30,7 @@ class ConnectedDevice {
     required this.address,
     required this.connectedAt,
     required this.platform,
+    this.displayName,
   });
 }
 
@@ -61,10 +66,10 @@ class WebSocketServer {
       port,
       shared: true,
     );
-    _log('ポート $port で待ち受け開始 (0.0.0.0:$port)');
+    _log('Listening on port $port (0.0.0.0:$port)');
     _server!.listen(
       _handleRequest,
-      onError: (Object e) => _log('サーバーエラー: $e'),
+      onError: (Object e) => _log('Server error: $e'),
     );
   }
 
@@ -80,11 +85,11 @@ class WebSocketServer {
   Future<void> _handleRequest(HttpRequest request) async {
     final remote = request.connectionInfo?.remoteAddress.address ?? 'unknown';
     _inboundRequestCount++;
-    _log('接続要求 #$inboundRequestCount from $remote');
+    _log('Connection request #$inboundRequestCount from $remote');
 
     try {
       if (!WebSocketTransformer.isUpgradeRequest(request)) {
-        _log('$remote → WebSocket 以外の要求を拒否');
+        _log('$remote → rejected non-WebSocket request');
         request.response
           ..statusCode = HttpStatus.badRequest
           ..close();
@@ -93,7 +98,7 @@ class WebSocketServer {
 
       final socket = await WebSocketTransformer.upgrade(request);
       final address = remote;
-      _log('$remote → WebSocket 確立');
+      _log('$remote → WebSocket established');
 
       var authenticated = false;
       String? deviceId;
@@ -111,6 +116,7 @@ class WebSocketServer {
                   authenticated = true;
                   final clientPlatform =
                       message['platform'] as String? ?? 'unknown';
+                  final clientName = parseClientDeviceName(message);
                   deviceId = DateTime.now().millisecondsSinceEpoch.toString();
                   final device = ConnectedDevice(
                     id: deviceId!,
@@ -118,20 +124,24 @@ class WebSocketServer {
                     address: address,
                     connectedAt: DateTime.now(),
                     platform: clientPlatform,
+                    displayName: clientName,
                   );
                   _devices[deviceId!] = device;
                   _devicesController.add(devices);
                   socket.add(jsonEncode({
                     'type': 'auth_ok',
                     'platform': Platform.operatingSystem,
+                    'name': bleHostDisplayName(),
                   }));
-                  _log('$remote → 認証成功 ($clientPlatform)');
+                  _log(
+                    '$remote → auth succeeded (${clientName ?? clientPlatform})',
+                  );
                 } else {
                   socket.add(jsonEncode({
                     'type': 'auth_error',
                     'message': 'Invalid token',
                   }));
-                  _log('$remote → 認証失敗（トークン不一致）');
+                  _log('$remote → auth failed (invalid token)');
                   socket.close();
                 }
               }
@@ -145,19 +155,19 @@ class WebSocketServer {
           if (deviceId != null) {
             _devices.remove(deviceId);
             _devicesController.add(devices);
-            _log('$remote → 切断');
+            _log('$remote → disconnected');
           }
         },
         onError: (_) {
           if (deviceId != null) {
             _devices.remove(deviceId);
             _devicesController.add(devices);
-            _log('$remote → エラーで切断');
+            _log('$remote → disconnected due to error');
           }
         },
       );
     } catch (e) {
-      _log('$remote → 処理エラー: $e');
+      _log('$remote → handler error: $e');
       try {
         request.response
           ..statusCode = HttpStatus.internalServerError
@@ -178,6 +188,7 @@ class WebSocketServer {
   }
 
   void _log(String message) {
+    developer.log(message, name: 'ClipSync.WebSocket');
     if (!_connectionLogController.isClosed) {
       _connectionLogController.add(
         ServerConnectionEvent(at: DateTime.now(), message: message),

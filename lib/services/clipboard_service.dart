@@ -38,6 +38,8 @@ class ClipboardService {
   String? _lastText;
   String? _lastImageHash;
   bool _ignoreNext = false;
+  bool _readBusy = false;
+  bool _readAgain = false;
 
   final _itemController = StreamController<ClipboardItem>.broadcast();
   Stream<ClipboardItem> get itemStream => _itemController.stream;
@@ -63,6 +65,23 @@ class ClipboardService {
   }
 
   Future<void> _readClipboard() async {
+    _readAgain = true;
+    if (_readBusy) return;
+    _readBusy = true;
+    try {
+      while (_readAgain) {
+        _readAgain = false;
+        await _readClipboardOnce();
+      }
+    } finally {
+      _readBusy = false;
+      if (_readAgain) {
+        unawaited(_readClipboard());
+      }
+    }
+  }
+
+  Future<void> _readClipboardOnce() async {
     if (_ignoreNext) {
       _ignoreNext = false;
       return;
@@ -70,7 +89,8 @@ class ClipboardService {
 
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
-    if (text != null && text.isNotEmpty && text != _lastText) {
+    if (text != null && text.isNotEmpty) {
+      if (text == _lastText) return;
       _lastText = text;
       _itemController.add(ClipboardItem.text(text));
       return;
@@ -80,10 +100,9 @@ class ClipboardService {
       final imageBytes = await Pasteboard.image;
       if (imageBytes != null) {
         final hash = base64Encode(imageBytes.sublist(0, imageBytes.length.clamp(0, 64)));
-        if (hash != _lastImageHash) {
-          _lastImageHash = hash;
-          _itemController.add(ClipboardItem.image(imageBytes));
-        }
+        if (hash == _lastImageHash) return;
+        _lastImageHash = hash;
+        _itemController.add(ClipboardItem.image(imageBytes));
       }
     } catch (_) {}
   }
