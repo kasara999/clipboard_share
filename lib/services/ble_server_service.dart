@@ -339,12 +339,18 @@ class BleServerService {
     } catch (e) {
       _log('getMaximumNotifyLength failed: $e');
     }
-    if (maxLen < 20) maxLen = 20;
+    if (maxLen < 1) maxLen = 1;
 
-    final chunks = BleMessageCodec.encode(
-      jsonEncode(message),
-      maxBytes: maxLen,
-    );
+    final List<Uint8List> chunks;
+    try {
+      chunks = BleMessageCodec.encode(
+        jsonEncode(message),
+        maxBytes: maxLen,
+      );
+    } catch (e) {
+      _log('Bluetooth message does not fit notify length $maxLen: $e');
+      return false;
+    }
     return _notifyChunks(central, characteristic, chunks);
   }
 

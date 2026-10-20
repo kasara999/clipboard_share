@@ -37,9 +37,18 @@ class ClipboardService {
   StreamSubscription<void>? _clipboardSub;
   String? _lastText;
   String? _lastImageHash;
-  bool _ignoreNext = false;
+  /// リモート書き込みが見えるまでのポーリング回数。古い内容で消費しない。
+  int _echoHoldPolls = 0;
+  bool _echoExpectImage = false;
   bool _readBusy = false;
   bool _readAgain = false;
+
+  /// ポーリングとリモート書き込みで同じ画像指紋を使う。
+  /// 画像全体の base64 先頭ではなく、先頭 64 バイトの base64。
+  static String imageFingerprint(Uint8List bytes) {
+    final n = bytes.length < 64 ? bytes.length : 64;
+    return base64Encode(bytes.sublist(0, n));
+  }
 
   final _itemController = StreamController<ClipboardItem>.broadcast();
   Stream<ClipboardItem> get itemStream => _itemController.stream;
@@ -82,8 +91,11 @@ class ClipboardService {
   }
 
   Future<void> _readClipboardOnce() async {
-    if (_ignoreNext) {
-      _ignoreNext = false;
+    if (_echoHoldPolls > 0) {
+      _echoHoldPolls--;
+      if (await _clipboardMatchesRemote()) {
+        _echoHoldPolls = 0;
+      }
       return;
     }
 
@@ -99,7 +111,7 @@ class ClipboardService {
     try {
       final imageBytes = await Pasteboard.image;
       if (imageBytes != null) {
-        final hash = base64Encode(imageBytes.sublist(0, imageBytes.length.clamp(0, 64)));
+        final hash = imageFingerprint(imageBytes);
         if (hash == _lastImageHash) return;
         _lastImageHash = hash;
         _itemController.add(ClipboardItem.image(imageBytes));
@@ -107,32 +119,57 @@ class ClipboardService {
     } catch (_) {}
   }
 
+  /// 期待するリモート内容がクリップボードに載るまでローカル変化として流さない。
+  void _armEchoHold({required bool image}) {
+    _echoHoldPolls = 4;
+    _echoExpectImage = image;
+  }
+
+  Future<bool> _clipboardMatchesRemote() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (_echoExpectImage) {
+      // 画像へ置き換わる前のテキストでは保留を終わらせない。
+      if (text != null && text.isNotEmpty) return false;
+      try {
+        final imageBytes = await Pasteboard.image;
+        if (imageBytes == null) return false;
+        return imageFingerprint(imageBytes) == _lastImageHash;
+      } catch (_) {
+        return false;
+      }
+    }
+    return text != null && text.isNotEmpty && text == _lastText;
+  }
+
   /// リモート受信直後に OS クリップボード連携（Universal Clipboard 等）で
   /// 同じ内容がローカルとして検知されるのを防ぐ。
   void noteRemoteContent(ClipboardItem item) {
     if (item.type == ClipboardItemType.text) {
       _lastText = item.text;
+      _armEchoHold(image: false);
     } else if (item.imageBytes != null) {
-      _lastImageHash =
-          base64Encode(item.imageBytes!.sublist(0, item.imageBytes!.length.clamp(0, 64)));
+      _lastImageHash = imageFingerprint(item.imageBytes!);
+      _armEchoHold(image: true);
     }
   }
 
   Future<void> setFromRemote(Map<String, dynamic> message) async {
-    _ignoreNext = true;
     final type = message['content_type'] as String?;
     if (type == 'text') {
       final text = message['content'] as String?;
       if (text != null) {
-        await Clipboard.setData(ClipboardData(text: text));
         _lastText = text;
+        _armEchoHold(image: false);
+        await Clipboard.setData(ClipboardData(text: text));
       }
     } else if (type == 'image') {
-      final base64 = message['content'] as String?;
-      if (base64 != null) {
-        final bytes = base64Decode(base64);
+      final encoded = message['content'] as String?;
+      if (encoded != null) {
+        final bytes = base64Decode(encoded);
+        _lastImageHash = imageFingerprint(bytes);
+        _armEchoHold(image: true);
         await Pasteboard.writeImage(bytes);
-        _lastImageHash = base64.substring(0, base64.length.clamp(0, 64));
       }
     }
   }

@@ -52,6 +52,8 @@ void main() {
 
     tearDown(() {
       service.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('pasteboard'), null);
     });
 
     test('テキスト変化を検知してstreamに流す', () async {
@@ -122,6 +124,8 @@ void main() {
 
     tearDown(() {
       service.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('pasteboard'), null);
     });
 
     test('テキストメッセージを受け取りクリップボードに書き込む', () async {
@@ -158,8 +162,46 @@ void main() {
       service.startPolling();
       await Future.delayed(const Duration(milliseconds: 700));
 
-      // _ignoreNext により最初のポーリングはスキップされる
       expect(received.length, equals(0));
+    });
+
+    test('画像の指紋はポーリングと同じ先頭バイトで、受信画像を再送しない', () async {
+      final bytes = Uint8List.fromList(List<int>.generate(128, (i) => i));
+      final whole = base64Encode(bytes);
+      expect(
+        ClipboardService.imageFingerprint(bytes),
+        isNot(whole.substring(0, 64)),
+      );
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.getData') return null;
+        if (call.method == 'Clipboard.setData') return null;
+        return null;
+      });
+      var imageReads = 0;
+      const pasteboard = MethodChannel('pasteboard');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(pasteboard, (call) async {
+        if (call.method == 'image') {
+          imageReads++;
+          return bytes;
+        }
+        return null;
+      });
+
+      final received = <ClipboardItem>[];
+      service.itemStream.listen(received.add);
+      await service.setFromRemote({
+        'type': 'clipboard',
+        'content_type': 'image',
+        'content': whole,
+      });
+      service.startPolling();
+      await Future.delayed(const Duration(milliseconds: 2800));
+
+      expect(imageReads, greaterThan(0));
+      expect(received, isEmpty);
     });
 
     test('画像メッセージのBase64デコードが正しい', () async {

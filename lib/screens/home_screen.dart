@@ -47,6 +47,8 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<_HistoryEntry> _history = [];   // クリップボード履歴（最大50件）
   String? _lastSharedKey;
   String? _bleError;
+  String? _bleNotice;
+  bool _bleReady = false;
 
   // StreamSubscription: Streamの購読を管理するオブジェクト
   // disposeで一括キャンセルできるようにリストで管理する
@@ -99,7 +101,15 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
 
-    if (!mounted || allow != true) return;
+    if (!mounted) return;
+    if (allow != true) {
+      setState(() {
+        _bleReady = false;
+        _bleNotice =
+            'Bluetooth listening is off. Allow Bluetooth to pair with your phone.';
+      });
+      return;
+    }
 
     await _bluetoothPermission.markCompleted();
     await _startBleServer();
@@ -136,9 +146,17 @@ class _HomeScreenState extends State<HomeScreen> {
           ? e.message
           : 'Could not start Bluetooth listening. '
               'Make sure Bluetooth is on and ClipSync is allowed in system settings.';
-      setState(() => _bleError = message);
+      setState(() {
+        _bleReady = false;
+        _bleError = message;
+      });
       return;
     }
+
+    _bleReady = true;
+    _bleError = null;
+    _bleNotice = null;
+    if (mounted) setState(() {});
 
     _subs.add(_bleServer.devicesStream.listen((devices) {
       if (!mounted) return;
@@ -259,8 +277,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (item == null) return;
     final remoteItem = item;
     final label = _remoteDeviceLabel(message);
+    final duplicate = _isDuplicateOfLast(remoteItem);
+    // クリップボードへ書く前に指紋を揃える。監視が受信画像を自分のコピーと誤認しない。
+    _rememberShared(remoteItem);
 
-    // スマホから来た内容を PC の実クリップボードへ反映（再ブロードキャストはしない）
     if (type == 'text' && remoteItem.text != null) {
       await _clipboardService.setFromRemote({
         'content_type': 'text',
@@ -273,12 +293,7 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     }
 
-    if (_isDuplicateOfLast(remoteItem)) {
-      _rememberShared(remoteItem);
-      return;
-    }
-
-    _rememberShared(remoteItem);
+    if (duplicate) return;
     _addEntry(_HistoryEntry(remoteItem, remoteLabel: label));
   }
 
@@ -406,24 +421,30 @@ class _HomeScreenState extends State<HomeScreen> {
             Row(
               children: [
                 Icon(
-                  _bleError == null
+                  _bleReady
                       ? Icons.bluetooth_connected
                       : Icons.bluetooth_disabled,
-                  color: _bleError == null ? Colors.green : Colors.red,
+                  color: _bleError != null
+                      ? Colors.red
+                      : _bleReady
+                          ? Colors.green
+                          : Colors.grey,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    _bleError == null
-                        ? 'Bluetooth ready (pair with QR)'
-                        : 'Cannot start Bluetooth',
+                    _bleError != null
+                        ? 'Cannot start Bluetooth'
+                        : _bleReady
+                            ? 'Bluetooth ready (pair with QR)'
+                            : 'Bluetooth is off',
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                 ),
                 FilledButton.icon(
                   icon: const Icon(Icons.qr_code, size: 18),
                   label: const Text('Show QR'),
-                  onPressed: _bleError == null
+                  onPressed: _bleReady
                       ? () => unawaited(_showQrDialog())
                       : null,
                 ),
@@ -434,6 +455,12 @@ class _HomeScreenState extends State<HomeScreen> {
               Text(
                 _bleError!,
                 style: const TextStyle(fontSize: 12, color: Colors.red),
+              ),
+            ] else if (_bleNotice != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _bleNotice!,
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
               ),
             ],
           ],
